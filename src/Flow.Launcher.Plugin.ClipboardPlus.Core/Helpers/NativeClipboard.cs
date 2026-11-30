@@ -4,6 +4,8 @@ using System.Buffers.Binary;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Media.Imaging;
 using System.Windows.Media;
@@ -45,13 +47,37 @@ public static class NativeClipboard
 
     [DllImport("kernel32.dll")] private static extern uint GetACP();
 
-    internal static byte[] EncodeRtf(string rtf, Encoding encoding) => encoding.GetBytes(rtf + "\0");
+    internal static byte[] EncodeRtf(string rtf, Encoding fallbackEncoding)
+    {
+        // Only inspect the initial RTF header, not escaped text or nested destinations.
+        var header = Regex.Match(rtf, @"\A\s*\{\\rtf[0-9]+(?:[ \r\n\t]*\\[a-zA-Z]+(?:-?[0-9]+)?[ ]?)*").Value;
+        var declared = Regex.Match(header, @"\\ansicpg(?<page>-?[0-9]+)(?![0-9a-zA-Z])");
+        Encoding encoding = fallbackEncoding;
+        if (declared.Success)
+        {
+            if (!int.TryParse(declared.Groups["page"].Value, out var page) || page <= 0)
+                throw new FormatException("Invalid RTF code page.");
+            encoding = CodePagesEncodingProvider.Instance.GetEncoding(page) ?? Encoding.GetEncoding(page);
+        }
+        else if (Regex.IsMatch(header, @"\\mac(?![a-zA-Z0-9])"))
+            encoding = CodePagesEncodingProvider.Instance.GetEncoding(10000)!;
+        else if (Regex.IsMatch(header, @"\\pc(?![a-zA-Z0-9])"))
+            encoding = CodePagesEncodingProvider.Instance.GetEncoding(437)!;
+        else if (Regex.IsMatch(header, @"\\pca(?![a-zA-Z0-9])"))
+            encoding = CodePagesEncodingProvider.Instance.GetEncoding(850)!;
+
+        // Preserve existing RTF escapes verbatim. Fail before opening the clipboard if
+        // literal characters cannot be represented, rather than silently replacing them.
+        var strictEncoding = (Encoding)encoding.Clone();
+        strictEncoding.EncoderFallback = EncoderFallback.ExceptionFallback;
+        return strictEncoding.GetBytes(rtf + "\0");
+    }
 
     public static void SetRichText(string rtf, string plainText)
     {
         var format = RegisterClipboardFormat("Rich Text Format");
         if (format == 0) throw new Win32Exception();
-        // RTF uses Windows ANSI bytes for literal characters; Unicode escapes remain ASCII.
+        // Use the document's declared encoding; the system ANSI page is only a fallback.
         var encoding = CodePagesEncodingProvider.Instance.GetEncoding((int)GetACP()) ?? Encoding.Default;
         SetFormats((format, EncodeRtf(rtf, encoding)), (UnicodeText, EncodeText(plainText)));
     }
@@ -125,25 +151,28 @@ public static class NativeClipboard
             // A real window is required: EmptyClipboard with a NULL owner cannot set data.
             owner = CreateWindowEx(0, "STATIC", "", 0, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
             if (owner == IntPtr.Zero) throw new Win32Exception();
-            if (!OpenClipboard(owner)) throw new COMException("Clipboard is busy.", CantOpen);
-            bool transferred = false;
-            try
+            // Retry acquisition only: keep the prepared buffers and owner on this STA thread.
+            WriteWithRetry(() => OpenClipboard(owner), () =>
             {
-                if (!EmptyClipboard()) throw new Win32Exception();
-                for (int i = 0; i < formats.Length; i++)
+                bool transferred = false;
+                try
                 {
-                    if (SetClipboardData(formats[i].Format, allocations[i]) == IntPtr.Zero)
-                        throw new Win32Exception();
-                    allocations[i] = IntPtr.Zero; // Windows owns the allocation after success.
+                    if (!EmptyClipboard()) throw new Win32Exception();
+                    for (int i = 0; i < formats.Length; i++)
+                    {
+                        if (SetClipboardData(formats[i].Format, allocations[i]) == IntPtr.Zero)
+                            throw new Win32Exception();
+                        allocations[i] = IntPtr.Zero; // Windows owns the allocation after success.
+                    }
+                    transferred = true;
                 }
-                transferred = true;
-            }
-            finally
-            {
-                // Never retry after EmptyClipboard/SetClipboardData: another application may
-                // already have consumed the data or placed a newer item in the clipboard.
-                if (!CloseClipboard() && transferred) throw new Win32Exception();
-            }
+                finally
+                {
+                    // Once acquired, never repeat EmptyClipboard/SetClipboardData, even if
+                    // transfer or close fails: another application may have consumed the data.
+                    if (!CloseClipboard() && transferred) throw new Win32Exception();
+                }
+            });
         }
         finally
         {
@@ -238,23 +267,21 @@ public static class NativeClipboard
 
     internal static bool IsBusy(Exception exception) => exception.HResult == CantOpen;
 
-    internal static async Task<Exception?> WriteWithRetryAsync(Func<Task> write, int attempts = 8, int delayMs = 100)
+    // Called on the dedicated STA worker, not the UI thread. The transfer runs at most once.
+    internal static void WriteWithRetry(Func<bool> tryOpen, Action transfer, int attempts = 8, int delayMs = 100)
     {
         if (attempts <= 0) throw new ArgumentOutOfRangeException(nameof(attempts));
+        if (delayMs < 0) throw new ArgumentOutOfRangeException(nameof(delayMs));
         for (int i = 0; i < attempts; i++)
         {
-            try
+            if (tryOpen())
             {
-                await write().ConfigureAwait(false);
-                return null;
+                transfer();
+                return;
             }
-            catch (Exception e)
-            {
-                if (!IsBusy(e) || i == attempts - 1) return e;
-                await Task.Delay(delayMs).ConfigureAwait(false);
-            }
+            if (i + 1 < attempts) Thread.Sleep(delayMs);
         }
-        throw new ArgumentOutOfRangeException(nameof(attempts));
+        throw new COMException("Clipboard is busy.", CantOpen);
     }
 
     internal static BitmapSource? TryDecodeImage(byte[] bytes, bool isDib, Action<int>? onError = null)

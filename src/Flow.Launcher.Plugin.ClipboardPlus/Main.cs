@@ -71,7 +71,6 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
     private const int ScoreInterval = 10000;
 
     // Clipboard retry times
-    private const int ClipboardRetryTimes = 8;
 
     // Retry interval
     private const int RetryInterval = 100;
@@ -1921,7 +1920,7 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
         var dataType = clipboardData.DataType;
         if (validObject is not null)
         {
-            var exception = await RetryActionOnSTAThreadAsync(() =>
+            var exception = await RunClipboardActionOnSTAThreadAsync(() =>
             {
                 switch (dataType)
                 {
@@ -1994,7 +1993,7 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
         var validObject = clipboardData.PlainTextToValid();
         if (validObject is not null)
         {
-            var exception = await RetryActionOnSTAThreadAsync(() =>
+            var exception = await RunClipboardActionOnSTAThreadAsync(() =>
             {
                 NativeClipboard.SetText(validObject);
             });
@@ -2046,7 +2045,7 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
 
         if (!string.IsNullOrEmpty(cachePath))
         {
-            var exception = await RetryActionOnSTAThreadAsync(() =>
+            var exception = await RunClipboardActionOnSTAThreadAsync(() =>
             {
                 NativeClipboard.SetFiles([cachePath]);
             });
@@ -2089,7 +2088,7 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
         if (clipboardData.Data is string[] filePaths)
         {
             var sortedFilePaths = ascend ? SortAscending(filePaths) : SortDescending(filePaths);
-            var exception = await RetryActionOnSTAThreadAsync(() =>
+            var exception = await RunClipboardActionOnSTAThreadAsync(() =>
             {
                 NativeClipboard.SetFiles(sortedFilePaths);
             });
@@ -2158,7 +2157,7 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
             return false;
         }
 
-        var exception = await RetryActionOnSTAThreadAsync(() => NativeClipboard.SetText(text));
+        var exception = await RunClipboardActionOnSTAThreadAsync(() => NativeClipboard.SetText(text));
         if (exception == null)
         {
             if (Settings.ShowNotification)
@@ -2251,7 +2250,7 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
         if (filePaths.Length > 0 && filePaths.All(FileUtils.Exists))
         {
             var filePathText = string.Join(Environment.NewLine, filePaths);
-            var exception = await RetryActionOnSTAThreadAsync(() =>
+            var exception = await RunClipboardActionOnSTAThreadAsync(() =>
             {
                 NativeClipboard.SetText(filePathText);
             });
@@ -2288,7 +2287,7 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
         var filePath = filePaths.FirstOrDefault();
         if (File.Exists(filePath))
         {
-            var exception = await RetryActionOnSTAThreadAsync(() =>
+            var exception = await RunClipboardActionOnSTAThreadAsync(() =>
             {
                 if (FileUtils.IsImageFile(filePath))
                 {
@@ -2326,8 +2325,19 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
 
     #endregion
 
-    private static Task<Exception?> RetryActionOnSTAThreadAsync(Action action) =>
-        NativeClipboard.WriteWithRetryAsync(() => Win32Helper.StartSTATaskAsync(action), ClipboardRetryTimes, RetryInterval);
+    // Prepare and write once on an STA worker; NativeClipboard retries acquisition only.
+    private static async Task<Exception?> RunClipboardActionOnSTAThreadAsync(Action action)
+    {
+        try
+        {
+            await Win32Helper.StartSTATaskAsync(action);
+            return null;
+        }
+        catch (Exception e)
+        {
+            return e;
+        }
+    }
 
     #endregion
 

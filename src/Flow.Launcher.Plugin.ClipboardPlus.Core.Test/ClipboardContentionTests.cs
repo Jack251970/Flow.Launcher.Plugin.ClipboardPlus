@@ -38,45 +38,99 @@ public class ClipboardContentionTests
         Assert.Equal(Encoding.ASCII.GetBytes(rtf + "\0"), NativeClipboard.EncodeRtf(rtf, Encoding.ASCII));
     }
 
-    [Fact]
-    public async Task BusyWriteRetriesUntilSuccess()
+    [Theory]
+    [InlineData(1251, "Ж", 1252)]
+    [InlineData(1252, "é", 1251)]
+    [InlineData(932, "日本", 1252)]
+    public void RtfEncodingHonorsDeclaredCodePage(int page, string literal, int fallbackPage)
     {
-        int calls = 0;
-        var error = await NativeClipboard.WriteWithRetryAsync(() =>
-        {
-            if (++calls < 3) throw new COMException("Synthetic", NativeClipboard.CantOpen);
-            return Task.CompletedTask;
-        }, delayMs: 0);
-        Assert.Null(error);
-        Assert.Equal(3, calls);
+        var rtf = @"{\rtf1\ansi\ansicpg" + page + " " + literal + @" \u937?}";
+        var expected = CodePagesEncodingProvider.Instance.GetEncoding(page)!.GetBytes(rtf + "\0");
+        var fallback = CodePagesEncodingProvider.Instance.GetEncoding(fallbackPage)!;
+        Assert.Equal(expected, NativeClipboard.EncodeRtf(rtf, fallback));
     }
 
     [Fact]
-    public async Task BusyWriteReportsFinalFailure()
+    public void RtfEncodingIgnoresEscapedCodePageInDocumentText()
     {
-        int calls = 0;
-        var failure = new COMException("Synthetic", NativeClipboard.CantOpen);
-        var result = await NativeClipboard.WriteWithRetryAsync(() =>
-        {
-            calls++;
-            throw failure;
-        }, attempts: 3, delayMs: 0);
-        Assert.Same(failure, result);
-        Assert.Equal(3, calls);
+        const string rtf = @"{\rtf1\ansi\ansicpg1252 Text \\ansicpg1251 é}";
+        Assert.Equal(CodePagesEncodingProvider.Instance.GetEncoding(1252)!.GetBytes(rtf + "\0"),
+            NativeClipboard.EncodeRtf(rtf, Encoding.ASCII));
     }
 
     [Fact]
-    public async Task PermanentWriteFailureIsNotRetried()
+    public void RtfEncodingIgnoresNestedCodePage()
     {
-        int calls = 0;
+        const string rtf = @"{\rtf1\ansi{\*\example \ansicpg1251} é}";
+        var encoding = CodePagesEncodingProvider.Instance.GetEncoding(1252)!;
+        Assert.Equal(encoding.GetBytes(rtf + "\0"), NativeClipboard.EncodeRtf(rtf, encoding));
+    }
+
+    [Fact]
+    public void RtfEncodingRejectsUnrepresentableLiteralInsteadOfCorruptingIt()
+    {
+        Assert.Throws<EncoderFallbackException>(() =>
+            NativeClipboard.EncodeRtf(@"{\rtf1\ansi\ansicpg1252 Ж}", Encoding.ASCII));
+    }
+
+    [Fact]
+    public void RtfEncodingRejectsUnsupportedCodePage()
+    {
+        Assert.ThrowsAny<ArgumentException>(() =>
+            NativeClipboard.EncodeRtf(@"{\rtf1\ansi\ansicpg99999 text}", Encoding.ASCII));
+    }
+
+    [Fact]
+    public void BusyWriteRetriesAcquisitionThenTransfersOnce()
+    {
+        int opens = 0, transfers = 0;
+        NativeClipboard.WriteWithRetry(() => ++opens == 3, () => transfers++, delayMs: 0);
+        Assert.Equal(3, opens);
+        Assert.Equal(1, transfers);
+    }
+
+    [Fact]
+    public void BusyWriteReportsFinalFailureWithoutTransfer()
+    {
+        int opens = 0, transfers = 0;
+        var error = Assert.Throws<COMException>(() => NativeClipboard.WriteWithRetry(
+            () => { opens++; return false; }, () => transfers++, attempts: 3, delayMs: 0));
+        Assert.Equal(NativeClipboard.CantOpen, error.HResult);
+        Assert.Equal(3, opens);
+        Assert.Equal(0, transfers);
+    }
+
+    [Fact]
+    public void PermanentAcquisitionFailureIsNotRetried()
+    {
+        int opens = 0;
         var failure = new InvalidOperationException("Synthetic");
-        var result = await NativeClipboard.WriteWithRetryAsync(() =>
-        {
-            calls++;
-            throw failure;
-        }, delayMs: 0);
-        Assert.Same(failure, result);
-        Assert.Equal(1, calls);
+        var error = Assert.Throws<InvalidOperationException>(() => NativeClipboard.WriteWithRetry(
+            () => { opens++; throw failure; }, () => throw new Exception("Unexpected transfer"), delayMs: 0));
+        Assert.Same(failure, error);
+        Assert.Equal(1, opens);
+    }
+
+    [Fact]
+    public void TransferFailureIsNotRetriedEvenWithBusyHResult()
+    {
+        int opens = 0, transfers = 0;
+        var failure = new COMException("Synthetic transfer failure", NativeClipboard.CantOpen);
+        var error = Assert.Throws<COMException>(() => NativeClipboard.WriteWithRetry(
+            () => { opens++; return true; }, () => { transfers++; throw failure; }, delayMs: 0));
+        Assert.Same(failure, error);
+        Assert.Equal(1, opens);
+        Assert.Equal(1, transfers);
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(1, -1)]
+    public void InvalidRetrySettingsDoNotAcquire(int attempts, int delayMs)
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => NativeClipboard.WriteWithRetry(
+            () => throw new Exception("Unexpected acquisition"), () => throw new Exception("Unexpected transfer"),
+            attempts, delayMs));
     }
 
     [Fact]

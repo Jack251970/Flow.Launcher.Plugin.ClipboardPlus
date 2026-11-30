@@ -6,7 +6,7 @@ This checklist covers the changes in PR #3 (issues #1 and #2). Use synthetic cli
 
 Use the existing Windows build workflow once the implementation is ready. Do not add a runner, workflow or publish a release just to test the patch.
 
-The regression suite uses synthetic byte arrays, bitmap pixels and injected clipboard contention. It intentionally does not modify the actual system clipboard during CI.
+The regression suite uses synthetic byte arrays, bitmap pixels and injected clipboard contention. It intentionally does not modify the actual system clipboard during CI. It checks declared RTF code pages, explicit failure for unrepresentable literal characters, bounded clipboard acquisition and the no-retry guarantee once transfer begins.
 
 ## Manual Windows validation (after successful build)
 
@@ -16,7 +16,8 @@ The regression suite uses synthetic byte arrays, bitmap pixels and injected clip
 - [ ] Confirm no multi-second WPF Flush failure or duplicate error notifications occur during normal use.
 - [ ] Copy a small synthetic screenshot and an image from a browser; check both histories and paste each into Paint.
 - [ ] Test PNG with transparency, an opaque BMP/DIB image, a DIBV5 image and a bitmap-only source where available.
-- [ ] Copy formatted text (RTF) and restore as RTF and as plain text; check both formatting and Unicode.
+- [ ] Copy formatted text (RTF) and restore as RTF and as plain text; check both formatting and Unicode, including a declared code page different from the Windows ANSI page (e.g. CP1251 Cyrillic on a CP1252 system).
+- [ ] Restore a large synthetic screenshot while another application briefly holds the clipboard; confirm preparation occurs once, only acquisition is retried and no duplicate paste or notification occurs.
 - [ ] Copy two synthetic temporary files in Explorer and restore as files, sorted files and paths; confirm Explorer pastes copies, not moves.
 - [ ] Test Copy & Paste and Copy & Delete, including temporary clipboard contention. Verify no stale paste or deletion on failed copy.
 - [ ] Copy several different items rapidly; confirm a delayed image read never replaces a newer record.
