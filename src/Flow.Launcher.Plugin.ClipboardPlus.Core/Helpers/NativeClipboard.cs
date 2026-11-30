@@ -45,13 +45,18 @@ public static class NativeClipboard
 
     public static void SetText(string text) => SetFormats((UnicodeText, EncodeText(text)));
 
+    public static void Clear() => SetFormats();
+
     [DllImport("kernel32.dll")] private static extern uint GetACP();
+
+    internal static byte[] EncodeRtf(string rtf) =>
+        EncodeRtf(rtf, CodePagesEncodingProvider.Instance.GetEncoding((int)GetACP()) ?? Encoding.Default);
 
     internal static byte[] EncodeRtf(string rtf, Encoding fallbackEncoding)
     {
         // Only inspect the initial RTF header, not escaped text or nested destinations.
         var header = Regex.Match(rtf, @"\A\s*\{\\rtf[0-9]+(?:[ \r\n\t]*\\[a-zA-Z]+(?:-?[0-9]+)?[ ]?)*").Value;
-        var declared = Regex.Match(header, @"\\ansicpg(?<page>-?[0-9]+)(?![0-9a-zA-Z])");
+        var declared = Regex.Match(header, @"\\ansicpg(?![a-zA-Z])(?<page>-?[0-9]+)?");
         Encoding encoding = fallbackEncoding;
         if (declared.Success)
         {
@@ -70,6 +75,14 @@ public static class NativeClipboard
         // literal characters cannot be represented, rather than silently replacing them.
         var strictEncoding = (Encoding)encoding.Clone();
         strictEncoding.EncoderFallback = EncoderFallback.ExceptionFallback;
+        // RTF control words and the clipboard terminator require ASCII-compatible bytes.
+        // UTF-16/32 and stateful encodings that change ASCII syntax are not valid here.
+        var ascii = new char[128];
+        for (int i = 0; i < ascii.Length; i++) ascii[i] = (char)i;
+        if (!strictEncoding.GetBytes(ascii).AsSpan().SequenceEqual(Encoding.ASCII.GetBytes(ascii)))
+            throw new FormatException("RTF code page is not ASCII-compatible.");
+        if (rtf.Contains('\0'))
+            throw new FormatException("RTF contains an embedded NUL.");
         return strictEncoding.GetBytes(rtf + "\0");
     }
 
@@ -78,8 +91,7 @@ public static class NativeClipboard
         var format = RegisterClipboardFormat("Rich Text Format");
         if (format == 0) throw new Win32Exception();
         // Use the document's declared encoding; the system ANSI page is only a fallback.
-        var encoding = CodePagesEncodingProvider.Instance.GetEncoding((int)GetACP()) ?? Encoding.Default;
-        SetFormats((format, EncodeRtf(rtf, encoding)), (UnicodeText, EncodeText(plainText)));
+        SetFormats((format, EncodeRtf(rtf)), (UnicodeText, EncodeText(plainText)));
     }
 
     // DROPFILES is a 20-byte structure followed by a double-NUL-terminated UTF-16 list.
@@ -152,7 +164,7 @@ public static class NativeClipboard
             owner = CreateWindowEx(0, "STATIC", "", 0, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
             if (owner == IntPtr.Zero) throw new Win32Exception();
             // Retry acquisition only: keep the prepared buffers and owner on this STA thread.
-            WriteWithRetry(() => OpenClipboard(owner), () =>
+            WriteWithRetry(() => TryOpenForWrite(owner), () =>
             {
                 bool transferred = false;
                 try
@@ -267,6 +279,18 @@ public static class NativeClipboard
 
     internal static bool IsBusy(Exception exception) => exception.HResult == CantOpen;
 
+    // OpenClipboard normally reports access denied when another process holds the lock.
+    // Preserve the bounded retry for an unspecified error, but report known permanent errors.
+    internal static bool IsTransientOpenError(int error) => error is 0 or 5 or 33 or 170;
+
+    private static bool TryOpenForWrite(IntPtr owner)
+    {
+        if (OpenClipboard(owner)) return true;
+        var error = Marshal.GetLastWin32Error();
+        if (IsTransientOpenError(error)) return false;
+        throw new Win32Exception(error);
+    }
+
     // Called on the dedicated STA worker, not the UI thread. The transfer runs at most once.
     internal static void WriteWithRetry(Func<bool> tryOpen, Action transfer, int attempts = 8, int delayMs = 100)
     {
@@ -324,6 +348,7 @@ public static class NativeClipboard
                 if (result != null) return result;
             }
             catch (Exception e) when (IsBusy(e)) { }
+            if (sequence() != expectedSequence) return null;
             if (i + 1 < attempts) await Task.Delay(delayMs);
         }
         return null;

@@ -11,7 +11,6 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media.Imaging;
 using WindowsInput;
-using Clipboard = System.Windows.Clipboard;
 
 namespace Flow.Launcher.Plugin.ClipboardPlus;
 
@@ -69,8 +68,6 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
     // Note: Get scores of the items further apart to make sure the ranking seqence of items is correct.
     // https://github.com/Flow-Launcher/Flow.Launcher/issues/2904
     private const int ScoreInterval = 10000;
-
-    // Clipboard retry times
 
     // Retry interval
     private const int RetryInterval = 100;
@@ -370,8 +367,17 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
                     AddSelectedCount = false,
                     Action = (c) =>
                     {
-                        _ = Win32Helper.StartSTATaskAsync(Clipboard.Clear);
-                        ClipboardMonitor?.CleanClipboard();
+                        _ = ExecuteCopyActionAsync(async () =>
+                        {
+                            var error = await RunClipboardActionOnSTAThreadAsync(NativeClipboard.Clear);
+                            if (error != null)
+                            {
+                                ReportCopyFailure("Clear clipboard failed", error);
+                                return false;
+                            }
+                            ClipboardMonitor?.CleanClipboard();
+                            return true;
+                        });
                         return true;
                     },
                 });
@@ -1066,7 +1072,7 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
     {
         Context.LogDebug(ClassName, "Clipboard changed");
 
-        if (sender is not IClipboardMonitor clipboardMonitor)
+        if (_disposed || sender is not IClipboardMonitor clipboardMonitor)
         {
             return;
         }
@@ -1078,6 +1084,7 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
         await RecordsLock.WaitAsync();
         try
         {
+            if (_disposed) return;
             // get clipboard data
             var clipboardData = GetClipboardDataItem(e.Content, e.DataType, StringUtils.GetGuid(), capturedAt, e.SourceApplication, clipboardText, clipboardRtfText, out var encodedImage);
 
@@ -1765,7 +1772,7 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
         await CopyActionLock.WaitAsync();
         try
         {
-            if (!Enum.IsDefined(action)) return;
+            if (_disposed || !Enum.IsDefined(action)) return;
             var paste = action is ClickAction.CopyPaste or ClickAction.CopyPasteDeleteList or ClickAction.CopyPasteDeleteListDatabase;
             if (paste) Context!.API.HideMainWindow();
             if (!await CopyToClipboard(pair)) return;
@@ -1786,7 +1793,10 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
     private async Task ExecuteCopyActionAsync(Func<Task<bool>> copy)
     {
         await CopyActionLock.WaitAsync();
-        try { await copy(); }
+        try
+        {
+            if (!_disposed) await copy();
+        }
         catch (Exception e) { ReportCopyFailure("Clipboard action failed", e); }
         finally { CopyActionLock.Release(); }
     }
@@ -2391,8 +2401,15 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
             return;
         }
 
-        await DisposeAsync(true);
-        GC.SuppressFinalize(this);
+        // Stop accepting queued copy actions and wait for an active write/paste to finish.
+        _disposed = true;
+        await CopyActionLock.WaitAsync();
+        try
+        {
+            await DisposeAsync(true);
+            GC.SuppressFinalize(this);
+        }
+        finally { CopyActionLock.Release(); }
     }
 
     protected virtual async ValueTask DisposeAsync(bool disposing)
@@ -2400,12 +2417,6 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
         if (disposing)
         {
             Context.LogDebug(ClassName, $"Enter dispose");
-
-            if (Database != null)
-            {
-                await Database.DisposeAsync();
-                Context.LogDebug(ClassName, $"Disposed DatabaseHelper");
-            }
 
             if (ClipboardMonitor != null)
             {
@@ -2421,17 +2432,26 @@ public class ClipboardPlus : IAsyncPlugin, IAsyncReloadable, IContextMenu, IPlug
                 Context.LogDebug(ClassName, $"Disposed WindowsClipboardHelper");
             }
 
-            if (RecordsList != null)
+            // Drain record processing after unsubscribing, before disposing the database.
+            await RecordsLock.WaitAsync();
+            try
             {
-                ClearRecordsList();
-                RecordsLock.Dispose();
-                Context.LogDebug(ClassName, $"Disposed RecordsList");
+                if (Database != null)
+                {
+                    await Database.DisposeAsync();
+                    Context.LogDebug(ClassName, $"Disposed DatabaseHelper");
+                }
+                if (RecordsList != null)
+                {
+                    ClearRecordsList();
+                    Context.LogDebug(ClassName, $"Disposed RecordsList");
+                }
             }
+            finally { RecordsLock.Release(); }
 
             GarbageCollect();
             Context.LogDebug(ClassName, $"Finish dispose");
 
-            _disposed = true;
         }
     }
 

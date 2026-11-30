@@ -51,6 +51,53 @@ public class ClipboardContentionTests
     }
 
     [Fact]
+    public void RtfEncodingAcceptsNumericControlWordWithoutSpaceDelimiter()
+    {
+        const string rtf = @"{\rtf1\ansi\ansicpg1251Text Ж}";
+        var encoding = CodePagesEncodingProvider.Instance.GetEncoding(1251)!;
+        Assert.Equal(encoding.GetBytes(rtf + "\0"), NativeClipboard.EncodeRtf(rtf, Encoding.ASCII));
+    }
+
+    [Theory]
+    [InlineData(1200)]
+    [InlineData(1201)]
+    [InlineData(12000)]
+    public void RtfEncodingRejectsNonAsciiCompatibleCodePages(int page)
+    {
+        Assert.Throws<FormatException>(() =>
+            NativeClipboard.EncodeRtf(@"{\rtf1\ansi\ansicpg" + page + " text}", Encoding.ASCII));
+    }
+
+    [Fact]
+    public void RtfEncodingRejectsEmbeddedNull()
+    {
+        Assert.Throws<FormatException>(() =>
+            NativeClipboard.EncodeRtf("{\\rtf1\\ansi A\0B}", Encoding.ASCII));
+    }
+
+    [Fact]
+    public async Task RtfPlainTextFallbackUsesDeclaredCodePage()
+    {
+        await Win32Helper.StartSTATaskAsync(() =>
+        {
+            const string rtf = @"{\rtf1\ansi\ansicpg1251 Ж}";
+            Assert.Equal("Ж", Flow.Launcher.Plugin.ClipboardPlus.Core.Utils.StringUtils.ConvertRtfToPlainText(rtf));
+        });
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(5, true)]
+    [InlineData(33, true)]
+    [InlineData(170, true)]
+    [InlineData(1400, false)]
+    [InlineData(8, false)]
+    public void OpenErrorClassificationIsBoundedToContention(int error, bool expected)
+    {
+        Assert.Equal(expected, NativeClipboard.IsTransientOpenError(error));
+    }
+
+    [Fact]
     public void RtfEncodingIgnoresEscapedCodePageInDocumentText()
     {
         const string rtf = @"{\rtf1\ansi\ansicpg1252 Text \\ansicpg1251 é}";

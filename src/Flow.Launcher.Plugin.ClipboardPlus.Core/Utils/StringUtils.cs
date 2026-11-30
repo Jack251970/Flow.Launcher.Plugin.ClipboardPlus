@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows.Documents;
+using Flow.Launcher.Plugin.ClipboardPlus.Core.Helpers;
 using DataFormats = System.Windows.DataFormats;
 using RichTextBox = System.Windows.Controls.RichTextBox;
 
@@ -298,7 +299,10 @@ public static partial class StringUtils
             // Load the RTF string into the RichTextBox
             var range = new TextRange(richTextBox.Document.ContentStart, richTextBox.Document.ContentEnd);
 
-            using (var stream = new MemoryStream(Encoding.Default.GetBytes(rtfString)))
+            // Decode the same RTF bytes that the native clipboard writer publishes.
+            // Exclude the clipboard-specific NUL terminator from the document stream.
+            var encoded = NativeClipboard.EncodeRtf(rtfString);
+            using (var stream = new MemoryStream(encoded, 0, encoded.Length - 1))
             {
                 range.Load(stream, DataFormats.Rtf);
             }

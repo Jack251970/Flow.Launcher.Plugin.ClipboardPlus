@@ -20,6 +20,8 @@ The regression suite uses synthetic byte arrays, bitmap pixels and injected clip
 - [ ] Restore a large synthetic screenshot while another application briefly holds the clipboard; confirm preparation occurs once, only acquisition is retried and no duplicate paste or notification occurs.
 - [ ] Copy two synthetic temporary files in Explorer and restore as files, sorted files and paths; confirm Explorer pastes copies, not moves.
 - [ ] Test Copy & Paste and Copy & Delete, including temporary clipboard contention. Verify no stale paste or deletion on failed copy.
+- [ ] Clear the clipboard while another application holds it; verify bounded retries, no stale cached state on failure, and serialization with restore actions.
+- [ ] Pause/stop monitoring and close Flow Launcher during a delayed capture or queued copy; confirm no pending capture is committed after stop and no disposed-resource errors occur.
 - [ ] Copy several different items rapidly; confirm a delayed image read never replaces a newer record.
 - [ ] Stop PasteBar and repeat basic text and image tests to check standalone behavior.
 - [ ] Restart Flow Launcher with persistence enabled; check that synthetic saved images restore normally.
