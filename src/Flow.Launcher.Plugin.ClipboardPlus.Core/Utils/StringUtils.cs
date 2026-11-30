@@ -1,5 +1,7 @@
 ﻿using System;
 using System.IO;
+using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -289,6 +291,95 @@ public static partial class StringUtils
 
     #region Rich Text
 
+    // Normalize literal characters for the WPF importer, without rewriting control words,
+    // Unicode fallback tokens, or binary destinations. The temporary uc1 group restores
+    // the surrounding group's uc value automatically.
+    internal static string NormalizeRtfLiteralUnicode(string rtf)
+    {
+        var result = new StringBuilder(rtf.Length);
+        var ucStack = new Stack<int>();
+        int uc = 1, skip = 0;
+        for (int i = 0; i < rtf.Length;)
+        {
+            char c = rtf[i];
+            if (c == '{' || c == '}')
+            {
+                skip = 0;
+                if (c == '{') ucStack.Push(uc);
+                else if (ucStack.Count > 0) uc = ucStack.Pop();
+                result.Append(c);
+                i++;
+                continue;
+            }
+
+            if (c == '\\' && i + 1 < rtf.Length)
+            {
+                int start = i++;
+                if (IsAsciiLetter(rtf[i]))
+                {
+                    int wordStart = i;
+                    while (i < rtf.Length && IsAsciiLetter(rtf[i])) i++;
+                    string word = rtf[wordStart..i];
+                    int numberStart = i;
+                    if (i < rtf.Length && rtf[i] == '-') i++;
+                    while (i < rtf.Length && rtf[i] is >= '0' and <= '9') i++;
+                    bool hasNumber = int.TryParse(rtf.AsSpan(numberStart, i - numberStart),
+                        NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int number);
+                    if (i < rtf.Length && rtf[i] == ' ') i++;
+                    // A managed string does not necessarily preserve the byte lengths of
+                    // raw binary destinations. Do not rewrite such a document.
+                    if (word == "bin") return rtf;
+                    if (skip > 0) skip--;
+                    else if (word == "uc" && hasNumber && number >= 0) uc = number;
+                    else if (word == "u" && hasNumber) skip = uc;
+                }
+                else
+                {
+                    // Escaped braces/backslashes and hex escapes are a single RTF token.
+                    char symbol = rtf[i++];
+                    if (symbol == '\'' && i + 1 < rtf.Length) i += 2;
+                    if (skip > 0) skip--;
+                }
+                result.Append(rtf, start, i - start);
+                continue;
+            }
+
+            if (c == '\r' || c == '\n')
+            {
+                result.Append(c);
+                i++;
+                continue;
+            }
+
+            if (skip > 0)
+            {
+                result.Append(c);
+                skip--;
+                i++;
+                continue;
+            }
+
+            if (c > 127)
+            {
+                result.Append(@"{\uc1");
+                while (i < rtf.Length && rtf[i] > 127)
+                {
+                    result.Append(@"\u").Append(unchecked((short)rtf[i]).ToString(CultureInfo.InvariantCulture)).Append('?');
+                    i++;
+                }
+                result.Append('}');
+            }
+            else
+            {
+                result.Append(c);
+                i++;
+            }
+        }
+        return result.ToString();
+    }
+
+    private static bool IsAsciiLetter(char c) => c is >= 'a' and <= 'z' or >= 'A' and <= 'Z';
+
     public static string ConvertRtfToPlainText(string rtfString)
     {
         try
@@ -299,9 +390,10 @@ public static partial class StringUtils
             // Load the RTF string into the RichTextBox
             var range = new TextRange(richTextBox.Document.ContentStart, richTextBox.Document.ContentEnd);
 
-            // Decode the same RTF bytes that the native clipboard writer publishes.
-            // Exclude the clipboard-specific NUL terminator from the document stream.
-            var encoded = NativeClipboard.EncodeRtf(rtfString);
+            // WPF's RTF reader can misinterpret literal ANSI bytes even with ansicpg.
+            // Preserve the managed Unicode characters as explicit RTF Unicode escapes.
+            // The clipboard writer still uses the original document's declared encoding.
+            var encoded = NativeClipboard.EncodeRtf(NormalizeRtfLiteralUnicode(rtfString));
             using (var stream = new MemoryStream(encoded, 0, encoded.Length - 1))
             {
                 range.Load(stream, DataFormats.Rtf);

@@ -86,6 +86,20 @@ public class ClipboardContentionTests
     }
 
     [Theory]
+    [InlineData(@"{\rtf1\ansi\ansicpg1251 Ж}", @"{\rtf1\ansi\ansicpg1251 {\uc1\u1046?}}")]
+    [InlineData(@"{\rtf1\ansi \uc1\u1046?é}", @"{\rtf1\ansi \uc1\u1046?{\uc1\u233?}}")]
+    [InlineData(@"{\rtf1\ansi \uc1\u1046\'3f é}", @"{\rtf1\ansi \uc1\u1046\'3f {\uc1\u233?}}")]
+    [InlineData(@"{\rtf1\ansi \uc0\u1046é}", @"{\rtf1\ansi \uc0\u1046{\uc1\u233?}}")]
+    [InlineData(@"{\rtf1\ansi \uc1{\uc0\u1046} \u233?Ж}", @"{\rtf1\ansi \uc1{\uc0\u1046} \u233?{\uc1\u1046?}}")]
+    [InlineData(@"{\rtf1\ansi \{é\}}", @"{\rtf1\ansi \{{\uc1\u233?}\}}")]
+    [InlineData(@"{\rtf1\ansi 😀}", @"{\rtf1\ansi {\uc1\u-10179?\u-8704?}}")]
+    [InlineData(@"{\rtf1\ansi é{\pict\bin2 AB}}", @"{\rtf1\ansi é{\pict\bin2 AB}}")]
+    public void RtfLiteralNormalizationPreservesControlSyntax(string input, string expected)
+    {
+        Assert.Equal(expected, Flow.Launcher.Plugin.ClipboardPlus.Core.Utils.StringUtils.NormalizeRtfLiteralUnicode(input));
+    }
+
+    [Theory]
     [InlineData(0, true)]
     [InlineData(5, true)]
     [InlineData(33, true)]
