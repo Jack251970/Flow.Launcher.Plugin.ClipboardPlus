@@ -15,7 +15,7 @@ public class Win32Helper
     [SupportedOSPlatform("windows5.0")]
     public static Task StartSTATaskAsync(Action action)
     {
-        var taskCompletionSource = new TaskCompletionSource();
+        var taskCompletionSource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Thread thread = new(() =>
         {
             PInvoke.OleInitialize();
@@ -48,7 +48,7 @@ public class Win32Helper
     [SupportedOSPlatform("windows5.0")]
     public static Task StartSTATaskAsync(Func<Task> func)
     {
-        var taskCompletionSource = new TaskCompletionSource();
+        var taskCompletionSource = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Thread thread = new(async () =>
         {
             PInvoke.OleInitialize();
@@ -81,7 +81,7 @@ public class Win32Helper
     [SupportedOSPlatform("windows5.0")]
     public static Task<T?> StartSTATaskAsync<T>(Func<T> func)
     {
-        var taskCompletionSource = new TaskCompletionSource<T?>();
+        var taskCompletionSource = new TaskCompletionSource<T?>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         Thread thread = new(() =>
         {
@@ -114,7 +114,7 @@ public class Win32Helper
     [SupportedOSPlatform("windows5.0")]
     public static Task<T?> StartSTATaskAsync<T>(Func<Task<T>> func)
     {
-        var taskCompletionSource = new TaskCompletionSource<T?>();
+        var taskCompletionSource = new TaskCompletionSource<T?>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         Thread thread = new(async () =>
         {
