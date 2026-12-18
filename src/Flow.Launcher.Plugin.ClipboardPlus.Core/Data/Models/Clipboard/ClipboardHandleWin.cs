@@ -28,30 +28,13 @@ internal class ClipboardHandleWin : BaseClipboardHandle, IDisposable
 
     private PluginInitContext? _context;
 
-    private bool _ready;
-
     #endregion
 
     #region Properties
 
-    /// <summary>
-    /// Checks if the handle is ready to monitor the system clipboard.
-    /// It is used to provide a final value for use whenever the property
-    /// 'ObserveLastEntry' is enabled.
-    /// </summary>
+    /// <summary>Whether monitoring is active; stopping must invalidate pending reads.</summary>
     [Browsable(false)]
-    internal bool Ready
-    {
-        get
-        {
-            if (ClipboardMonitorInstance.ObserveLastEntry)
-            {
-                _ready = true;
-            }
-            return _ready;
-        }
-        set => _ready = value;
-    }
+    internal bool Ready { get; set; }
 
     // instant in monitor
     internal ClipboardMonitorWin ClipboardMonitorInstance { get; set; } = null!;
@@ -76,8 +59,8 @@ internal class ClipboardHandleWin : BaseClipboardHandle, IDisposable
     /// </summary>
     public void StartMonitoring()
     {
-        Clipboard.ContentChanged += OnClipboardChanged;
         Ready = true;
+        Clipboard.ContentChanged += OnClipboardChanged;
     }
 
     /// <summary>
@@ -85,9 +68,9 @@ internal class ClipboardHandleWin : BaseClipboardHandle, IDisposable
     /// </summary>
     public void StopMonitoring()
     {
+        Ready = false;
         Clipboard.ContentChanged -= OnClipboardChanged;
         _context.LogDebug(ClassName, "Clipboard content changed listener removed.");
-        Ready = false;
     }
 
     /// <summary>
@@ -98,76 +81,101 @@ internal class ClipboardHandleWin : BaseClipboardHandle, IDisposable
         try
         {
             // If clipboard-monitoring is enabled, proceed to listening.
-            if ((!Ready) || ClipboardMonitorInstance == null || (!ClipboardMonitorInstance.MonitorClipboard))
+            if (_disposed || !Ready || ClipboardMonitorInstance == null || !ClipboardMonitorInstance.MonitorClipboard)
             {
                 return;
             }
 
-            // If the clipboard is empty, return.
-            var dataObj = Clipboard.GetContent();
-            if (dataObj is null)
-            {
-                return;
-            }
-
-            // If the source application is excluded, return.
+            var sequence = NativeClipboard.GetClipboardSequenceNumber();
+            // Snapshot source before waiting; don't attribute a newer clipboard event to it.
             if (GetApplicationInfo() && ClipboardMonitorInstance.IsPathExcluded(_executablePath))
-            {
                 return;
-            }
+            var source = new SourceApplication(_executableHandle, _executableName, _executableTitle, _executablePath);
 
-            // Here no need to handle clipboard action in sta thread
-            // Determines whether a file/files have been cut/copied.
-            if (ClipboardMonitorInstance.ObservableFormats.Images && IsDataImage(dataObj))
+            var hasNativeImage = ClipboardMonitorInstance.ObservableFormats.Images && NativeClipboard.HasImage();
+            var dataObj = hasNativeImage ? null : await NativeClipboard.ReadWithRetryAsync(
+                () => Task.FromResult<DataPackageView?>(Clipboard.GetContent()),
+                NativeClipboard.GetClipboardSequenceNumber, sequence);
+
+            if (ClipboardMonitorInstance.ObservableFormats.Images &&
+                (hasNativeImage || (dataObj != null && IsDataImage(dataObj))))
             {
-                // Make sure on the application dispatcher.
-                _ = System.Windows.Application.Current.Dispatcher.InvokeAsync(async () =>
+                var capturedImage = await NativeClipboard.ReadWithRetryAsync<System.Windows.Media.Imaging.BitmapSource>(async () =>
                 {
+                    var nativeImage = await Task.Run(() => NativeClipboard.GetClipboardSequenceNumber() != sequence ? null : NativeClipboard.ReadNativeImage(
+                        code => _context.LogWarn(ClassName, $"Native image decode failed (HRESULT 0x{code:X8}); trying next format.")));
+                    if (nativeImage != null) return nativeImage;
+                    if (_disposed || !Ready || !ClipboardMonitorInstance.MonitorClipboard ||
+                        NativeClipboard.GetClipboardSequenceNumber() != sequence) return null;
+                    // Refresh the view on every attempt, rather than reusing a stale WinRT view.
                     try
                     {
-                        if (await GetImageContentAsync(dataObj) is BitmapImage capturedImage)
+                        var view = Clipboard.GetContent();
+                        if (view != null && IsDataImage(view))
                         {
-                            ClipboardMonitorInstance.ClipboardImage = capturedImage;
-
-                            if (GetApplicationInfo())
-                            {
-                                ClipboardMonitorInstance.Invoke(
-                                    capturedImage,
-                                    DataType.Image,
-                                    new SourceApplication(
-                                        _executableHandle,
-                                        _executableName,
-                                        _executableTitle,
-                                        _executablePath
-                                    )
-                                );
-                            }
+                            var image = await GetImageContentAsync(view, code => _context.LogWarn(ClassName, $"WinRT image read failed (HRESULT 0x{code:X8})."));
+                            if (image != null) return image;
                         }
                     }
-                    catch (Exception)
+                    catch (COMException ex) when (ex.HResult == DV_E_FORMATETC || ex.HResult == DV_E_TYMED ||
+                        ex.HResult == DV_E_CLIPFORMAT || ex.HResult == CLIPBOARD_E_BAD_DATA)
                     {
-                        // Ignored
+                        _context.LogWarn(ClassName, $"WinRT image format unavailable (HRESULT 0x{ex.HResult:X8}); trying WPF fallback.");
                     }
-                });
+                    // WPF can expose a bitmap for native DIB/DIBV5 clipboard formats.
+                    return await Win32Helper.StartSTATaskAsync(() =>
+                    {
+                        var image = System.Windows.Clipboard.GetImage();
+                        if (image?.CanFreeze == true) image.Freeze();
+                        return image?.IsFrozen == true ? image : null;
+                    });
+                }, NativeClipboard.GetClipboardSequenceNumber, sequence);
+
+                if (capturedImage != null && !_disposed && Ready && ClipboardMonitorInstance.MonitorClipboard && NativeClipboard.GetClipboardSequenceNumber() == sequence)
+                {
+                    ClipboardMonitorInstance.ClipboardImage = capturedImage;
+                    ClipboardMonitorInstance.Invoke(capturedImage, DataType.Image, source);
+                    return;
+                }
+                if (_disposed || !Ready || !ClipboardMonitorInstance.MonitorClipboard ||
+                    NativeClipboard.GetClipboardSequenceNumber() != sequence) return;
+                _context.LogWarn(ClassName, "Image capture failed after bounded retries.");
+                // A failed native image representation must not discard usable text/files
+                // carried by the same clipboard item.
+                dataObj = await NativeClipboard.ReadWithRetryAsync(
+                    () => Task.FromResult<DataPackageView?>(Clipboard.GetContent()),
+                    NativeClipboard.GetClipboardSequenceNumber, sequence);
+            }
+
+            if (_disposed || !Ready || !ClipboardMonitorInstance.MonitorClipboard || NativeClipboard.GetClipboardSequenceNumber() != sequence)
+                return;
+            if (dataObj is null)
+            {
+                _context.LogWarn(ClassName, "Clipboard content unavailable after bounded retries.");
+                return;
             }
             // Determines whether plain text or rich text has been cut/copied.
-            else if (ClipboardMonitorInstance.ObservableFormats.Texts && IsDataText(dataObj))
+            if (ClipboardMonitorInstance.ObservableFormats.Texts && IsDataText(dataObj))
             {
-                var (plainText, richText, dataType) = await GetTextContentAsync(dataObj);
+                var capturedText = await NativeClipboard.ReadWithRetryAsync<Tuple<string, string, DataType>>(async () =>
+                {
+                    var view = Clipboard.GetContent();
+                    if (view == null || !IsDataText(view)) return null;
+                    var (plain, rich, type) = await GetTextContentAsync(view);
+                    return Tuple.Create(plain, rich, type);
+                }, NativeClipboard.GetClipboardSequenceNumber, sequence);
+                if (capturedText == null || _disposed || !Ready || !ClipboardMonitorInstance.MonitorClipboard ||
+                    NativeClipboard.GetClipboardSequenceNumber() != sequence) return;
+                var (plainText, richText, dataType) = capturedText;
                 ClipboardMonitorInstance.ClipboardText = plainText;
                 ClipboardMonitorInstance.ClipboardRtfText = richText;
 
-                if (GetApplicationInfo())
+                if (!_disposed && Ready && ClipboardMonitorInstance.MonitorClipboard && NativeClipboard.GetClipboardSequenceNumber() == sequence)
                 {
                     ClipboardMonitorInstance.Invoke(
                         dataType == DataType.PlainText ? plainText : richText,
                         dataType,
-                        new SourceApplication(
-                            _executableHandle,
-                            _executableName,
-                            _executableTitle,
-                            _executablePath
-                        )
+                        source
                     );
                 }
             }
@@ -178,43 +186,43 @@ internal class ClipboardHandleWin : BaseClipboardHandle, IDisposable
                 // that the copied content is of a complex object type since the file-drop
                 // format is able to capture more-than-just-file content in the clipboard.
                 // Therefore assign the content its rightful type.
-                if (await GetFilesContentAsync(dataObj) is string[] capturedFiles)
+                var files = await NativeClipboard.ReadWithRetryAsync<string[]>(async () =>
                 {
+                    var view = Clipboard.GetContent();
+                    return view != null && IsDataFiles(view) ? await GetFilesContentAsync(view) : null;
+                }, NativeClipboard.GetClipboardSequenceNumber, sequence);
+                if (_disposed || !Ready || !ClipboardMonitorInstance.MonitorClipboard ||
+                    NativeClipboard.GetClipboardSequenceNumber() != sequence) return;
+                if (files is { Length: > 0 } capturedFiles)
+                {
+                    if (_disposed || !Ready || !ClipboardMonitorInstance.MonitorClipboard || NativeClipboard.GetClipboardSequenceNumber() != sequence) return;
                     // Clear all existing files before update.
                     ClipboardMonitorInstance.ClipboardFiles.Clear();
                     ClipboardMonitorInstance.ClipboardFiles.AddRange(capturedFiles);
                     ClipboardMonitorInstance.ClipboardFile = capturedFiles[0];
 
-                    if (GetApplicationInfo())
+                    if (!_disposed && Ready && ClipboardMonitorInstance.MonitorClipboard && NativeClipboard.GetClipboardSequenceNumber() == sequence)
                     {
                         ClipboardMonitorInstance.Invoke(
                             capturedFiles,
                             DataType.Files,
-                            new SourceApplication(
-                                _executableHandle,
-                                _executableName,
-                                _executableTitle,
-                                _executablePath
-                            )
+                            source
                         );
                     }
                 }
                 else
                 {
+                    var text = IsDataPlainText(dataObj) ? await GetTextAsync(dataObj) : string.Empty;
+                    if (_disposed || !Ready || !ClipboardMonitorInstance.MonitorClipboard || NativeClipboard.GetClipboardSequenceNumber() != sequence) return;
                     ClipboardMonitorInstance.ClipboardObject = dataObj;
-                    ClipboardMonitorInstance.ClipboardText = await dataObj.GetTextAsync() ?? string.Empty;
+                    ClipboardMonitorInstance.ClipboardText = text;
 
-                    if (GetApplicationInfo())
+                    if (!_disposed && Ready && ClipboardMonitorInstance.MonitorClipboard && NativeClipboard.GetClipboardSequenceNumber() == sequence)
                     {
                         ClipboardMonitorInstance.Invoke(
                             dataObj,
                             DataType.Other,
-                            new SourceApplication(
-                                _executableHandle,
-                                _executableName,
-                                _executableTitle,
-                                _executablePath
-                            )
+                            source
                         );
                     }
                 }
@@ -222,17 +230,12 @@ internal class ClipboardHandleWin : BaseClipboardHandle, IDisposable
             // Determines whether an unknown object has been cut/copied.
             else if (ClipboardMonitorInstance.ObservableFormats.Others && (!IsDataFiles(dataObj)))
             {
-                if (GetApplicationInfo())
+                if (!_disposed && Ready && ClipboardMonitorInstance.MonitorClipboard && NativeClipboard.GetClipboardSequenceNumber() == sequence)
                 {
                     ClipboardMonitorInstance.Invoke(
                         dataObj,
                         DataType.Other,
-                        new SourceApplication(
-                            _executableHandle,
-                            _executableName,
-                            _executableTitle,
-                            _executablePath
-                        )
+                        source
                     );
                 }
             }
@@ -245,9 +248,7 @@ internal class ClipboardHandleWin : BaseClipboardHandle, IDisposable
         }
         catch (COMException e) when (e.HResult == CLIPBOARD_E_CANT_OPEN)
         {
-            // Sometimes the clipboard is locked and cannot be accessed.
-            // System.Runtime.InteropServices.COMException (0x800401D0)
-            // OpenClipboard Failed (0x800401D0 (CLIPBRD_E_CANT_OPEN))
+            _context.LogWarn(ClassName, $"Clipboard read contention (HRESULT 0x{e.HResult:X8}).");
         }
         catch (COMException e) when (e.HResult == CLIPBOARD_E_BAD_DATA)
         {
@@ -270,7 +271,7 @@ internal class ClipboardHandleWin : BaseClipboardHandle, IDisposable
         }
         catch (Exception e)
         {
-            _context.LogException(ClassName, "Clipboard changed event failed.", e);
+            _context.LogWarn(ClassName, $"Clipboard capture failed (HRESULT 0x{e.HResult:X8}).");
         }
     }
 
@@ -304,7 +305,7 @@ internal class ClipboardHandleWin : BaseClipboardHandle, IDisposable
         return dataObj.Contains(StandardDataFormats.StorageItems);
     }
 
-    public static async Task<BitmapImage?> GetImageContentAsync(DataPackageView dataObj)
+    public static async Task<BitmapImage?> GetImageContentAsync(DataPackageView dataObj, Action<int>? onError = null)
     {
         try
         {
@@ -334,17 +335,17 @@ internal class ClipboardHandleWin : BaseClipboardHandle, IDisposable
                         capturedImage.Freeze();
                     }
 
-                    return capturedImage;
+                    return capturedImage.IsFrozen ? capturedImage : null;
                 }
                 catch (NotSupportedException ex) when (ex.InnerException is COMException comEx && (uint)comEx.HResult == 0x88982F50)
                 {
-                    // System.Runtime.InteropServices.COMException (0x88982F50): The component cannot be found. (0x88982F50)
+                    onError?.Invoke(comEx.HResult);
                 }
             }
         }
-        catch (Exception)
+        catch (Exception e)
         {
-            // Ignored
+            onError?.Invoke(e.HResult);
         }
 
         return null;
@@ -402,7 +403,8 @@ internal class ClipboardHandleWin : BaseClipboardHandle, IDisposable
             {
                 try
                 {
-                    itemsList.Add(item.Path);
+                    if (!string.IsNullOrEmpty(item.Path))
+                        itemsList.Add(item.Path);
                 }
                 catch (Exception ex) when (ex.HResult == DV_E_FORMATETC || ex.HResult == DV_E_TYMED || ex.HResult == DV_E_CLIPFORMAT)
                 {
@@ -450,8 +452,8 @@ internal class ClipboardHandleWin : BaseClipboardHandle, IDisposable
     {
         if (disposing)
         {
-            StopMonitoring();
             _disposed = true;
+            StopMonitoring();
         }
     }
 
